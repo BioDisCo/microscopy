@@ -170,3 +170,6 @@ id_rsa
 /sample.mp4
 /first-frame.jpg
 /first-video.mp4
+
+.DS_Store
+data/

@@ -62,10 +62,9 @@ Run these from the Mac. Use fresh filenames on repeated tests.
 ssh pi-motic 'uname -m; rpicam-hello --list-cameras'
 ssh pi-motic 'microscope-capture first-frame.jpg'
 ssh pi-motic 'microscope-capture first-video.mp4 --seconds 3'
-scp pi-motic:first-frame.jpg pi-motic:first-video.mp4 .
-open first-frame.jpg
+ssh pi-motic microscope-capture --show-folder
 ```
 
-The Pi 4 should report `aarch64` and an `imx477` sensor with a 4056 × 3040 full-resolution mode. Open the video to verify playback, then launch [Live microscope.command](../Live%20microscope.command) on the Mac to check focus. If the camera list is empty, power down before inspecting the ribbon. The stock Trixie image uses `camera_auto_detect=1` in `/boot/firmware/config.txt`.
+The Pi 4 should report `aarch64` and an `imx477` sensor with a 4056 × 3040 full-resolution mode. Retrieve the video from the printed recording folder to verify playback, then run [live-microscope.sh](../live-microscope.sh) on the Mac to check focus. If the camera list is empty, power down before inspecting the ribbon. The stock Trixie image uses `camera_auto_detect=1` in `/boot/firmware/config.txt`.
 
 Restore any experiment recordings and objective-specific calibration measurements from your research backups. For a replacement camera or changed optics, check the scale with a stage micrometer.
