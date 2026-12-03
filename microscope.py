@@ -1,22 +1,24 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["PySide6-Essentials>=6.8,<7"]
+# dependencies = ["PySide6-Essentials>=6.8,<7", "Pillow>=10"]
 # ///
 """Control the microscope Pi from a Mac."""
 
 import argparse
+import math
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 import shlex
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QDir, QProcess, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter
+from PIL import Image, ImageChops, ImageFilter
+from PySide6.QtCore import QDir, QPointF, QRectF, QProcess, QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMenu, QMenuBar, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -57,9 +59,63 @@ class Preview(QWidget):
     def __init__(self):
         super().__init__()
         self.image = QImage()
+        self.layers = {}
         self.message = "Connect to see the live field."
         self.setMinimumSize(420, 260)
         self.setAccessibleName("Microscope live preview")
+
+        self.objective = 4.0
+        self.adapter = 0.5
+        self.zoom = 1.0
+        self.offset = QPointF()
+        self.drag = None
+        self.setToolTip("Scroll over a border to zoom. Drag to pan. Double-click to fit.")
+
+    def image_rect(self):
+        scale = min(self.width() / self.image.width(), self.height() / self.image.height()) * self.zoom
+        w, h = self.image.width() * scale, self.image.height() * scale
+        limit_x, limit_y = max(0, (w-self.width())/2), max(0, (h-self.height())/2)
+        self.offset = QPointF(max(-limit_x, min(limit_x, self.offset.x())),
+                              max(-limit_y, min(limit_y, self.offset.y())))
+        return QRectF((self.width()-w)/2 + self.offset.x(), (self.height()-h)/2 + self.offset.y(), w, h)
+
+    def set_zoom(self, value, anchor=None):
+        value = min(16.0, max(1.0, value))
+        center = QPointF(self.width()/2, self.height()/2)
+        point = anchor if anchor is not None else center
+        self.offset = (point-center) + (self.offset-(point-center)) * (value/self.zoom)
+        self.zoom = value
+        if value == 1:
+            self.offset = QPointF()
+        self.setCursor(Qt.CursorShape.OpenHandCursor if value > 1 else Qt.CursorShape.ArrowCursor)
+        if not self.image.isNull():
+            self.image_rect()
+        self.update()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta:
+            self.set_zoom(self.zoom * 2**(max(-240, min(delta, 240))/240), event.position())
+            event.accept()
+
+    def mousePressEvent(self, event):
+        if self.zoom > 1 and event.button() == Qt.MouseButton.LeftButton:
+            self.drag = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.drag is not None:
+            self.offset += event.position() - self.drag
+            self.drag = event.position()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        self.drag = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor if self.zoom > 1 else Qt.CursorShape.ArrowCursor)
+
+    def mouseDoubleClickEvent(self, event):
+        self.drag = None
+        self.set_zoom(1)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -68,12 +124,194 @@ class Preview(QWidget):
             painter.setPen(QColor("#cdd5d8"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
         else:
-            size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            rect = self.rect()
-            rect.setSize(size)
-            rect.moveCenter(self.rect().center())
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(rect, self.image)
+            image_rect = self.image_rect()
+            painter.drawImage(image_rect, self.image)
+            for item, outline in self.layers.values():
+                if item.checkState() == Qt.CheckState.Checked:
+                    painter.drawImage(image_rect, outline)
+            self.draw_scale(painter, image_rect)
+
+    def draw_scale(self, painter, image_rect):
+        # Both preview modes cover the full IMX477 width (4056 pixels at 1.55 µm).
+        um_per_point = 4056 * 1.55 / (self.objective * self.adapter * image_rect.width())
+        visible = image_rect.intersected(QRectF(self.rect()))
+        target_um = min(170, visible.width() * 0.24) * um_per_point
+        decade = 10 ** math.floor(math.log10(target_um))
+        length_um = max(k * decade for k in (1, 2, 5) if k * decade <= target_um)
+        width = length_um / um_per_point
+        unit = f"{length_um / 1000:g} mm" if length_um >= 1000 else f"{length_um:g} µm"
+        text = f"≈ {unit}"
+        metrics = painter.fontMetrics()
+        box_w = max(width, metrics.horizontalAdvance(text)) + 20
+        box_h = metrics.height() + 19
+        box = QRectF(visible.right()-box_w-12, visible.bottom()-box_h-12, box_w, box_h)
+        painter.fillRect(box, QColor(0, 0, 0, 170))
+        painter.setPen(QPen(Qt.GlobalColor.white, 2))
+        painter.drawText(box.adjusted(0, 2, 0, -12), Qt.AlignmentFlag.AlignCenter, text)
+        x, y = box.center().x() - width/2, box.bottom() - 9
+        painter.drawLine(QPointF(x, y), QPointF(x+width, y))
+        for end in (x, x+width):
+            painter.drawLine(QPointF(end, y-3), QPointF(end, y+3))
+
+
+def load_outline(path, color):
+    with Image.open(path, formats=["PNG"]) as source:
+        width, height = source.size
+        if not math.isclose(width / height, 4056 / 3040, rel_tol=0.0015):
+            raise ValueError(f"{width} × {height} does not match the full microscope field. Export an uncropped mask.")
+        if width * height > 25_000_000:
+            raise ValueError("Export the mask at the camera or preview resolution.")
+        alpha = None
+        if "A" in source.getbands() or "transparency" in source.info:
+            alpha = source.convert("RGBA").getchannel("A")
+            if alpha.getextrema()[0] == 255:
+                # Binary masks are sometimes exported as fully opaque RGBA.
+                alpha = None
+        if alpha is None:
+            gray = source.convert("L")
+            values = gray.getcolors(3)
+            if values is None or any(v not in (0, 1, 255) for _, v in values):
+                raise ValueError("Use a transparent outline PNG or a binary mask with a white region on black.")
+            region = gray.point(lambda v: 255 if v else 0)
+            radius = max(1, round(width / 1014))
+            alpha = ImageChops.subtract(region, region.filter(ImageFilter.MinFilter(2 * radius + 1)))
+        if alpha.getbbox() is None:
+            raise ValueError("This mask contains no visible outline.")
+        # Keep the cached overlay at the live stream resolution, including thin lines.
+        alpha.thumbnail((2028, 1520), Image.Resampling.LANCZOS)
+        data = alpha.tobytes()
+        channel = QImage(data, alpha.width, alpha.height, alpha.width, QImage.Format.Format_Alpha8)
+        outline = QImage(channel.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        outline.fill(color)
+        outline.setAlphaChannel(channel)
+        return outline
+
+
+class MaskLayers(QWidget):
+    colors = ("#00f6c4", "#ffae42", "#cf90ff", "#59baff", "#ff8699")
+
+    def __init__(self, preview, button):
+        super().__init__()
+        self.preview = preview
+        self.button = button
+        self.next_color = 0
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 0, 8, 4)
+        self.list = QListWidget()
+        self.list.setAccessibleName("Reference mask layers")
+        self.list.setFixedHeight(72)
+        self.list.itemChanged.connect(lambda _: preview.update())
+        row.addWidget(self.list, 1)
+        buttons = QVBoxLayout()
+        add = QPushButton("Add masks…")
+        add.clicked.connect(self.choose)
+        buttons.addWidget(add)
+        self.remove = QPushButton("Remove")
+        self.remove.setEnabled(False)
+        self.remove.clicked.connect(self.remove_selected)
+        self.list.currentRowChanged.connect(lambda i: self.remove.setEnabled(i >= 0))
+        buttons.addWidget(self.remove)
+        row.addLayout(buttons)
+        button.toggled.connect(self.setVisible)
+        self.hide()
+
+    def choose(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add reference masks", "", "PNG masks (*.png)")
+        self.add_files(paths)
+
+    def add_files(self, paths):
+        errors = []
+        for name in paths:
+            path = Path(name).resolve()
+            if path in self.preview.layers:
+                item, _ = self.preview.layers[path]
+            else:
+                color = QColor(self.colors[self.next_color % len(self.colors)])
+                try:
+                    outline = load_outline(path, color)
+                except (OSError, ValueError, Image.DecompressionBombError) as error:
+                    errors.append(f"{path.name} — {error}")
+                    continue
+                item = QListWidgetItem(path.name)
+                item.setData(Qt.ItemDataRole.UserRole, str(path))
+                item.setData(Qt.ItemDataRole.DecorationRole, color)
+                item.setToolTip(str(path))
+                self.preview.layers[path] = item, outline
+                self.list.insertItem(0, item)
+                self.next_color += 1
+            item.setCheckState(Qt.CheckState.Checked)
+            self.list.setCurrentItem(item)
+            self.button.setChecked(True)
+        self.refresh()
+        if errors:
+            QMessageBox.warning(self, "Could not load mask", "\n".join(errors))
+
+    def remove_selected(self):
+        item = self.list.currentItem()
+        if item is not None:
+            del self.preview.layers[Path(item.data(Qt.ItemDataRole.UserRole))]
+            self.list.takeItem(self.list.currentRow())
+            self.refresh()
+
+    def refresh(self):
+        self.button.setText(f"Layers ({len(self.preview.layers)})")
+        self.preview.update()
+
+
+def add_optics_controls(layout, preview):
+    settings = QSettings("BioDisCo", "Microscope")
+    row = QHBoxLayout()
+    row.setContentsMargins(8, 2, 8, 2)
+    for label, key, values, default in (
+        ("Objective", "objective", (2, 4, 10, 20, 40, 60, 100), 4),
+        ("Camera adapter", "adapter", (0.35, 0.5, 0.65, 1, 1.5), 0.5),
+    ):
+        combo = QComboBox()
+        for value in values:
+            combo.addItem(f"{value:g}×", value)
+        stored = settings.value(f"optics/{key}", default, type=float)
+        selected = stored if stored in values else default
+        combo.setCurrentIndex(values.index(selected))
+        setattr(preview, key, selected)
+        def changed(index, box=combo, attr=key):
+            value = box.itemData(index)
+            setattr(preview, attr, value)
+            settings.setValue(f"optics/{attr}", value)
+            preview.update()
+        combo.currentIndexChanged.connect(changed)
+        combo.setAccessibleName(label)
+        row.addWidget(QLabel(label))
+        row.addWidget(combo)
+        row.addSpacing(8)
+    row.addStretch()
+    button = QPushButton("Layers (0)")
+    button.setCheckable(True)
+    row.addWidget(button)
+    layout.addLayout(row)
+    layers = MaskLayers(preview, button)
+    layout.addWidget(layers)
+    return layers
+
+
+def add_view_menu(layout, window, preview):
+    bar = QMenuBar(window)
+    bar.setNativeMenuBar(False)
+    menu = bar.addMenu("View")
+    commands = [
+        ("Zoom in", ["+", "="], lambda: preview.set_zoom(preview.zoom * 2**0.5)),
+        ("Zoom out", ["-"], lambda: preview.set_zoom(preview.zoom / 2**0.5)),
+        ("Reset zoom (fit image)", ["0"], lambda: preview.set_zoom(1)),
+        ("Full screen", ["F"], lambda: window.showNormal() if window.isFullScreen() else window.showFullScreen()),
+    ]
+    for label, shortcuts, callback in commands:
+        action = QAction(label, window)
+        action.setShortcuts([QKeySequence(key) for key in shortcuts])
+        action.triggered.connect(callback)
+        menu.addAction(action)
+        window.addAction(action)
+    layout.setMenuBar(bar)
+    return menu
 
 
 class Recorder(QWidget):
@@ -90,6 +328,7 @@ class Recorder(QWidget):
         self.resize(QSize(900, 760))
         self.process = None
         self.stage = "idle"
+        self.monitoring = False
         self.next_capture = False
         self.temp = None
         self.buffer = bytearray()
@@ -114,7 +353,9 @@ class Recorder(QWidget):
         connection.addWidget(self.connection_status)
         layout.addLayout(connection)
         self.preview = Preview()
+        add_view_menu(layout, self, self.preview)
         layout.addWidget(self.preview, 1)
+        self.layers = add_optics_controls(layout, self.preview)
 
         controls = QHBoxLayout()
         self.mode = QComboBox()
@@ -188,7 +429,7 @@ class Recorder(QWidget):
             widget.setEnabled(available)
         self.capture_button.setText({"Photo": "Take photo", "Video": "Record video",
                                      "Time-lapse": "Start time-lapse"}[mode])
-        self.capture_button.setEnabled(available and self.stage == "live" and not self.preview.image.isNull())
+        self.capture_button.setEnabled(available and self.stage == "live" and not self.monitoring and not self.preview.image.isNull())
         self.change_folder.setEnabled(available)
         self.copy_button.setEnabled(available and self.last_capture is not None)
         self.location.setText(f"Recording folder on Pi   {self.pi_folder or 'Connect to view'}")
@@ -296,6 +537,7 @@ class Recorder(QWidget):
             self.run("folder", self.remote("microscope-capture", "--show-folder"))
 
     def start_preview(self):
+        self.monitoring = False
         self.buffer.clear()
         self.preview.image = QImage()
         self.preview.message = "Connecting…"
@@ -313,6 +555,7 @@ class Recorder(QWidget):
 
     def run(self, stage, command):
         self.stage = stage
+        self.setWindowTitle("Microscope recorder")
         self.diagnostic.clear()
         proc = QProcess(self)
         self.process = proc
@@ -331,6 +574,10 @@ class Recorder(QWidget):
     def read_stderr(self):
         self.diagnostic.extend(bytes(self.process.readAllStandardError()))
         del self.diagnostic[:-8192]
+        if self.stage == "live" and b"Watching active time-lapse" in self.diagnostic:
+            self.monitoring = True
+            self.connection_status.setText("Watching time-lapse")
+            self.refresh()
 
     def read_stdout(self):
         chunk = bytes(self.process.readAllStandardOutput())
@@ -351,11 +598,14 @@ class Recorder(QWidget):
             self.preview.image = frame
             self.preview.update()
             if first:
-                self.connection_status.setText(f"Live  ·  {frame.width()} × {frame.height()}")
+                label = "Watching time-lapse" if self.monitoring else "Live"
+                dimensions = f"{frame.width()} × {frame.height()}"
+                self.connection_status.setText(f"{label}  ·  {dimensions}")
+                self.setWindowTitle(f"Microscope recorder — {label} — {dimensions}")
                 self.refresh()
 
     def request_capture(self):
-        if self.stage != "live" or self.next_capture:
+        if self.stage != "live" or self.next_capture or self.monitoring:
             return
         if self.mode.currentText() == "Time-lapse" and self.interval.value() >= self.hours.value() * 3600:
             self.result.setText("Choose a frame interval shorter than the time-lapse duration.")
@@ -408,6 +658,7 @@ class Recorder(QWidget):
                     return
             else:
                 self.result.setText(detail or "Could not read the recording folder. Check the Pi recorder installation.")
+            self.setWindowTitle("Microscope recorder")
             self.connection_status.setText("Disconnected")
             self.preview.image = QImage()
             self.preview.message = "Connect to see the live field."
@@ -442,9 +693,10 @@ class Recorder(QWidget):
             self.preview.image = QImage()
             self.preview.message = "Connect to see the live field."
             self.preview.update()
+            self.setWindowTitle("Microscope recorder")
             self.connection_status.setText("Disconnected")
             if stage == "live":
-                self.result.setText(detail or "Live stream ended. Check the Pi connection and reconnect.")
+                self.result.setText("Time-lapse preview ended." if self.monitoring and code == 0 else detail or "Live stream ended. Check the Pi connection and reconnect.")
         elif stage == "timelapse":
             self.preview.image = QImage()
             self.preview.message = "Time-lapse on the Pi" if code == 0 else "Preview stopped"
@@ -487,10 +739,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="SSH host (default: last host or pi-motic)")
     parser.add_argument("--folder", type=Path, help="initial destination for optional Copy to Mac exports")
+    parser.add_argument("--mask", action="append", default=[], metavar="PNG", help="load a reference mask layer (repeatable)")
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
     window = Recorder(args.host, args.folder)
     window.show()
+    window.layers.add_files(args.mask)
     sys.exit(app.exec())
 
 

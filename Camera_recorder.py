@@ -2,15 +2,21 @@
 """Save a microscope still or timed video on the Raspberry Pi."""
 
 import argparse
-from datetime import datetime
+import csv
+import fcntl
+import io
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import select
+import sys
+import time
 from shutil import disk_usage
 import subprocess
 from tempfile import NamedTemporaryFile, mkdtemp
 from threading import Event
-from time import sleep
+from time import monotonic, sleep
 
 
 RECORDINGS = "microscope-recordings"
@@ -80,6 +86,143 @@ def check_space(required):
     if free < required:
         raise ValueError(f"estimated capture needs {required / 1e9:.2f} GB; "
                          f"only {free / 1e9:.2f} GB free in {Path.cwd()}")
+
+
+def preview_directory():
+    # tmpfs survives SSH logout and does not write preview frames to either drive.
+    path = Path("/dev/shm") / f"microscope-{os.getuid()}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    stat = path.lstat()
+    if path.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise RuntimeError(f"unsafe preview directory: {path}")
+    return path
+
+
+class PreviewOutput(io.BufferedIOBase):
+    def __init__(self, directory):
+        super().__init__()
+        self.pending = directory / "next.jpg"
+        self.latest = directory / "live.jpg"
+
+    def write(self, frame):
+        # Viewers read only complete frames. A slow or absent viewer never blocks the encoder.
+        try:
+            self.pending.write_bytes(frame)
+            self.pending.replace(self.latest)
+        except OSError:
+            pass  # A preview failure must not interrupt acquisition on the recording drive.
+        return len(frame)
+
+
+def watch_time_lapse(keypress=False):
+    directory = preview_directory()
+    latest = directory / "live.jpg"
+    with (directory / "run.lock").open("a") as lock:
+        previous = None
+        received = False
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # Only the acquisition process holds an exclusive lock.
+            else:
+                if not received:
+                    print("No active time-lapse to watch.", file=sys.stderr)
+                    return 3
+                return 0
+            if not received:
+                print("Watching active time-lapse", file=sys.stderr, flush=True)
+                received = True
+            try:
+                with latest.open("rb") as frame:
+                    stamp = os.fstat(frame.fileno()).st_mtime_ns
+                    if stamp != previous:
+                        sys.stdout.buffer.write(frame.read())
+                        sys.stdout.buffer.flush()
+                        previous = stamp
+            except FileNotFoundError:
+                pass  # The first preview frame is still being prepared.
+            except BrokenPipeError:
+                return 0
+            if keypress:
+                if select.select([sys.stdin], [], [], 0.1)[0]:
+                    if sys.stdin.buffer.readline().strip().lower() in (b"", b"x"):
+                        return 0
+            else:
+                sleep(0.1)
+
+
+def record_time_lapse(duration, interval):
+    from picamera2 import Picamera2
+    from picamera2.encoders import JpegEncoder
+    from picamera2.outputs import FileOutput
+
+    run = Path.cwd()
+    if run.parent != recording_folder(configured_drive()) or not run.name.startswith("timelapse-"):
+        raise ValueError("start the run with timelapse.sh in the configured recording folder")
+    if any(run.glob("frame-*.jpg")):
+        raise ValueError("time-lapse directory already contains frames")
+
+    directory = preview_directory()
+    preview = PreviewOutput(directory)
+    with (directory / "run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("another time-lapse is already running") from error
+        preview.latest.unlink(missing_ok=True)
+        try:
+            with Picamera2() as camera:
+                config = camera.create_still_configuration(
+                    main={"size": camera.sensor_resolution, "format": "BGR888"},
+                    lores={"size": (2028, 1520), "format": "YUV420"},
+                    controls={"FrameRate": 6}, buffer_count=3,
+                )
+                camera.configure(config)
+                camera.options["quality"] = 93
+                camera.start_encoder(JpegEncoder(num_threads=2, q=80), FileOutput(preview), name="lores")
+                camera.start()
+                sleep(2)
+                start = monotonic()
+                count = 0
+                expected = (duration + interval - 1) // interval
+                with Path("frames.csv").open("x", newline="") as manifest:
+                    rows = csv.writer(manifest)
+                    rows.writerow(["filename", "capture_utc", "elapsed_ms", "exposure_us", "analogue_gain", "digital_gain"])
+                    for offset in range(0, duration, interval):
+                        delay = start + offset - monotonic()
+                        if delay <= -interval:
+                            continue  # A storage stall must not cause a burst of catch-up frames.
+                        sleep(max(0, delay))
+                        with camera.captured_request() as request:
+                            metadata = request.get_metadata()
+                            sensor = metadata["SensorTimestamp"]
+                            wall = metadata.get("FrameWallClock")
+                            if wall is None:
+                                wall = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME) + sensor
+                            request.save("main", ".pending.jpg")
+                        filename = Path(f"frame-{count:06d}.jpg")
+                        Path(".pending.jpg").replace(filename)
+                        if count == 0:
+                            first_sensor = sensor
+                        utc = datetime.fromtimestamp(wall / 1e9, timezone.utc).isoformat(timespec="milliseconds")
+                        rows.writerow([filename.name, utc.replace("+00:00", "Z"), round((sensor-first_sensor)/1e6),
+                                       metadata.get("ExposureTime"), metadata.get("AnalogueGain"), metadata.get("DigitalGain")])
+                        manifest.flush()
+                        count += 1
+                        if count == 1:
+                            size = filename.stat().st_size
+                            check_space(size * (expected - 1))
+                            Path("size-estimate.txt").write_text(
+                                f"First JPEG: {size / 1e6:.2f} MB. About {size * expected / 1e9:.2f} GB "
+                                f"for {expected} frames at this size.\n")
+                            print("Recording started.", flush=True)
+                sleep(max(0, start + duration - monotonic()))
+            print(f"Finished with {count} frames.", flush=True)
+        finally:
+            preview.latest.unlink(missing_ok=True)
+            preview.pending.unlink(missing_ok=True)
+            Path(".pending.jpg").unlink(missing_ok=True)
 
 
 def record_video(camera, filename, seconds):
@@ -163,11 +306,23 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
     actions.add_argument("--use-internal", action="store_true", help="select the Pi account's dedicated recording folder")
     actions.add_argument("--show-folder", action="store_true", help="print the configured Pi recording folder")
     actions.add_argument("--new-time-lapse", type=int, metavar="FRAMES", help="prepare a run directory for timelapse.sh")
+    actions.add_argument("--watch", action="store_true", help="read the current time-lapse preview over stdout")
+    actions.add_argument("--record-time-lapse", type=int, nargs=2, metavar=("SECONDS", "INTERVAL"),
+                         help=argparse.SUPPRESS)
+    parser.add_argument("--keypress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seconds", type=int, help="record video for this many seconds")
     args = parser.parse_args()
     if args.seconds is not None and not args.output:
         parser.error("--seconds applies only to MP4 recordings")
     try:
+        if args.watch:
+            sys.exit(watch_time_lapse(args.keypress))
+        if args.record_time_lapse:
+            duration, interval = args.record_time_lapse
+            if not 0 < interval < duration:
+                parser.error("interval must be positive and shorter than duration")
+            record_time_lapse(duration, interval)
+            return
         if args.use_drive is not None or args.use_internal:
             configure_storage(args.use_drive)
             return

@@ -7,7 +7,7 @@ usage() {
 Usage: timelapse.sh [DURATION_MINUTES INTERVAL_SECONDS [SSH_HOST]]
        timelapse.sh -h | --help
 
-Save numbered JPEGs in the configured Pi recording folder. Close the live viewer with Q first.
+Save numbered JPEGs in the configured Pi recording folder. Close the standalone focus viewer with Q before starting.
 With no arguments, record for 3 days at one frame per minute on pi-motic.
 At 3 MB per JPEG, this is about 13 GB for 4,320 frames.
 The run continues when the Mac disconnects.
@@ -44,53 +44,19 @@ host=${3-pi-motic}
 [[ -n $host && $host != -* && $host != *[[:space:]]* ]] || usage_error "Supply an SSH host such as pi-motic or user@hostname."
 folder=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -- "$host" sh -s -- "$duration" "$interval" <<'REMOTE'
 set -eu
-command -v rpicam-still >/dev/null || { echo "Missing rpicam-still on the Pi." >&2; exit 1; }
-folder=$(microscope-capture --new-time-lapse "$(($1 / $2))")
+folder=$(microscope-capture --new-time-lapse "$((($1 + $2 - 1) / $2))")
 cd "$folder"
-# Run independently of SSH. Keep the selected filesystem as the working directory.
-nohup sh -s -- "$1" "$2" >capture.log 2>&1 <<'CAPTURE' &
-set -eu
-rpicam-still --nopreview --timeout "${1}000" --timelapse "${2}000" \
-    --framestart 0 -o frame-%06d.jpg </dev/null &
-camera=$!
-trap 'kill "$camera" 2>/dev/null || true' 0
-# JPEG ends with FF D9. Waiting for that marker also works on USB filesystems
-# that cannot create the symbolic link used by rpicam-still --latest.
-while kill -0 "$camera" 2>/dev/null; do
-    if [ -s frame-000000.jpg ] && [ "$(tail -c 2 frame-000000.jpg | od -An -tx1 | tr -d '[:space:]')" = ffd9 ]; then
-        break
-    fi
-    sleep 1
-done
-if [ -s frame-000000.jpg ]; then
-    bytes=$(wc -c < frame-000000.jpg)
-    frames=$(($1 / $2))
-    awk -v bytes="$bytes" -v frames="$frames" 'BEGIN {
-        printf "First JPEG: %.2f MB. About %.2f GB for %.0f frames at this size.\n", bytes/1e6, bytes*frames/1e9, frames
-    }' >size-estimate.txt
-    available=$(df -Pk . | awk 'END {print $4}')
-    if ! awk -v bytes="$bytes" -v frames="$frames" -v kb="$available" 'BEGIN {exit !(bytes*(frames-1) <= kb*1024)}'; then
-        kill "$camera" 2>/dev/null || true
-        wait "$camera" || true
-        echo "Stopped: the first JPEG projects more data than fits on this recording volume." >&2
+nohup microscope-capture --record-time-lapse "$1" "$2" </dev/null >capture.log 2>&1 &
+worker=$!
+# Confirm an actual saved frame before telling the user they can disconnect.
+while ! grep -Fxq 'Recording started.' capture.log; do
+    if ! kill -0 "$worker" 2>/dev/null; then
+        tail -n 15 capture.log >&2
+        echo "Time-lapse failed to start. Log: $folder/capture.log" >&2
         exit 1
     fi
-fi
-wait "$camera" || { rc=$?; echo "Capture failed (rpicam-still exit $rc)." >&2; exit 1; }
-trap - 0
-set -- frame-*.jpg
-test -s "$1" || { echo "No frames saved." >&2; exit 1; }
-echo "Finished with $# frames."
-CAPTURE
-worker=$!
-# Surface immediate camera errors before disconnecting. Later errors go to the log.
-sleep 2
-if ! kill -0 "$worker" 2>/dev/null && ! wait "$worker"; then
-    tail -n 15 capture.log >&2
-    echo "Run failed. Full log on the Pi: $PWD/capture.log" >&2
-    echo "If the camera is busy, press Q in the live viewer or wait for the active capture to finish." >&2
-    exit 1
-fi
+    sleep 0.25
+done
 echo "$folder"
 REMOTE
 ) || {
@@ -105,5 +71,6 @@ printf 'Recording folder: %s\n' "$folder"
 printf 'Requested a %s-minute run with one frame every %s seconds. The Mac can disconnect.\n' "$minutes" "$interval"
 # Quote the path for the remote shell, then quote the whole command for the Mac.
 printf -v quoted_folder '%q' "$folder"
+printf 'Watch from any new laptop session: ./live-microscope.sh --watch %q\n' "$host"
 printf 'After the first JPEG, check projected storage: ssh %q %q\n' "$host" "cat $quoted_folder/size-estimate.txt"
 printf 'Check progress or camera errors: ssh %q %q\n' "$host" "tail -n 10 $quoted_folder/capture.log"

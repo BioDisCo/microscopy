@@ -41,9 +41,27 @@ The window displays the Pi recording folder and the saved path. For photos and v
 
 ## Live view on the Mac
 
-Run `./live-microscope.sh` on the Mac. It streams the IMX477's full field over SSH using its 2028 × 1520 binned mode at a requested 12 frames per second. Press **Q** in the viewer to stop streaming and release the camera. The Mac needs `ffplay`, available through `brew install ffmpeg-full`.
+Run `./live-microscope.sh` on the Mac. It streams the IMX477's full field over SSH using its 2028 × 1520 binned mode at a requested 12 frames per second. Press **Q** in the viewer to stop streaming and release the camera. The Mac viewer uses `uv` and Qt, like the recorder window. Scroll over a feature to zoom, then drag to pan. The **View** menu lists zoom in/out (**+**/**−**), reset to fit (**0**), and full screen (**F**). Double-click also resets zoom. These controls affect only the Mac display. Set **Objective** and **Camera adapter** below the image to match the physical optics. The scale bar follows preview zoom and is marked ≈ because it uses the nominal 1.55 µm IMX477 pixel pitch and optical magnifications. Verify the scale with a stage micrometer for measurements.
 
 To choose a different SSH destination, run `./live-microscope.sh user@hostname`.
+
+Run `./live-microscope.sh --watch` to open the live image with the PNG layers saved in the active experiment’s `masks/` folder on the Pi. Each layer has its own color and visibility checkbox. Use **Layers → Add masks…** to add local outlines and **Remove** to take the selected layer out of the viewer. To start with specific local files instead:
+
+```sh
+./live-microscope.sh --watch --mask frame-000014-outline.png --mask later-outline.png
+```
+
+Export each mask as an uncropped PNG of the same field and orientation as the camera. Use a transparent background with an opaque line, or a binary mask with the region white (1 or 255) and background black (0). The viewer outlines binary regions. Layers follow display zoom and pan and stay fixed in camera coordinates across frames. Moving the stage or changing optics changes the alignment. The Pi saves the original camera images.
+
+## Checking a running experiment
+
+Once `timelapse.sh` prints the recording folder, you can disconnect the Mac, close its lid, or leave the lab. Keep the Pi and the recording drive powered. When you return to its network, run:
+
+```sh
+./live-microscope.sh --watch
+```
+
+This shows a continuous 2028 × 1520 color preview (requested 6 frames/s) from the same camera session that saves the full-resolution JPEGs. Press **Q** to leave and repeat the command whenever you return. Watch mode exits if there is no active experiment. The GUI's **Connect** button also attaches to an active run. The window title shows the received preview dimensions. The recorder selects the preview size when a run starts. During a run the Pi keeps only the latest preview in shared memory. The laptop can drop frames or disconnect without blocking or stopping acquisition.
 
 ## Time-lapse on the Pi
 
@@ -53,11 +71,13 @@ Focus in the live viewer, then press **Q** to release the camera. Run `./timelap
 ./timelapse.sh 120 30
 ```
 
-The launcher uses `rpicam-still` on the Pi. Each run gets a new folder of numbered JPEGs in the selected recording folder. The Mac can disconnect after launch. The launcher prints commands to check the capture log and storage estimate. Wait for `Finished with … frames.` in the log before exporting. To use another SSH destination, supply it as the third argument.
+The launcher starts the Picamera2 recorder as a detached process on the Pi. Each run gets a new folder of numbered JPEGs in the selected recording folder. The Mac can disconnect after launch. The launcher prints commands to check the capture log and storage estimate. Wait for `Finished with … frames.` in the log before exporting. To use another SSH destination, supply it as the third argument.
 
 Both scripts accept `-h` or `--help`. The time-lapse script reports immediate capture failures in Terminal. If a capture stops later, check the printed log command for the camera's error message.
 
 The default run produces about 4,320 full-resolution JPEGs (4056 × 3040). At 3 MB per JPEG the sequence takes about 13 GB. Compression depends on the scene. After the first frame, the Pi writes its measured size and the projected total to `size-estimate.txt`. The launcher prints the command to read it.
+
+Each new run includes `frames.csv` with one row per saved JPEG. `capture_utc` is the exposure timestamp from the Pi clock in ISO 8601 UTC to milliseconds. `elapsed_ms` is the difference between that frame’s sensor timestamp and the first frame’s sensor timestamp, rounded to the nearest millisecond. Use these measured intervals for analysis. The requested interval controls scheduling, and clock drift matters over long runs. The other columns give exposure time in microseconds, analogue gain, and digital gain.
 
 To make a movie, run this inside the copied folder on the Mac with FFmpeg installed. It plays 10 captured frames per second.
 
