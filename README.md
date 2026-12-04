@@ -2,6 +2,24 @@
 
 Capture images and videos on a headless Raspberry Pi and view the microscope live on a Mac. Tested on a Raspberry Pi 4 running 64-bit Raspberry Pi OS Trixie with an IMX477 camera.
 
+## What runs where
+
+The desktop client is tested on macOS. Its GUI uses Qt, and its launchers use SSH, Bash and Zsh. Linux and Windows clients have not been verified.
+
+| Where it runs | Command | Purpose |
+| --- | --- | --- |
+| Mac | `./microscope.py` | Open the recorder GUI to control the Pi over SSH. |
+| Mac | `./live-microscope.sh` | Open the focusing view, or attach to a running time-lapse. Use `--watch` to watch only. |
+| Mac | `./timelapse.sh` | Start a detached recording on the Pi. The Mac can leave once the first frame is confirmed. |
+| Pi | `microscope-capture` | Access the camera, save captures, and serve live frames. From the Mac, use `ssh pi-motic microscope-capture --help`. |
+
+The three Mac commands above each accept `--help`. Their implementation is split as follows:
+
+- `client/recorder.py` and `client/preview.py` are imported libraries for the recorder window and shared preview widgets.
+- `client/live-window.py` is a helper program. The live launcher starts it on the Mac and sends JPEG frames to its standard input.
+- `pi/microscope-capture` is the standalone Python program installed on the Pi. The original source paths `Camera_recorder.py` and `live-window.py` remain as compatibility links.
+- `recovery/make-user-data.py` is a standalone provisioning script. Run it on the computer preparing a replacement SD card. The Pi consumes its generated configuration at first boot.
+
 ## Setup
 
 For a replacement Pi or a failed card, follow the [headless recovery guide](recovery/README.md). It also covers SSH access for a new researcher and package updates through a Mac.
@@ -11,7 +29,7 @@ On the Mac, verify that `ssh pi-motic hostname` works with your SSH key. The exa
 The Pi uses the Raspberry Pi OS packages `python3-picamera2` and `rpicam-apps-core`. On the Pi, run `rpicam-hello --list-cameras` to check that the IMX477 is detected. To install the recorder, run the following from this checkout on the Mac:
 
 ```sh
-ssh pi-motic 'sudo install -m 755 /dev/stdin /usr/local/bin/microscope-capture' < Camera_recorder.py
+ssh pi-motic 'sudo install -m 755 /dev/stdin /usr/local/bin/microscope-capture' < pi/microscope-capture
 ```
 
 ## Recording storage
@@ -35,7 +53,7 @@ Enter the Pi's SSH host and choose **Connect**. The preview shows the full camer
 
 - **Photo** saves a full-resolution JPEG or PNG.
 - **Video** records an MP4 for the selected number of seconds.
-- **Time-lapse** starts `timelapse.sh` with the selected duration and interval, initially 72 hours and 60 seconds. The window shows the commands for checking storage and reading the log. You can close the window once the Pi accepts the run.
+- **Time-lapse** starts `timelapse.sh` with the selected duration and interval, initially 168 hours and 60 seconds. The window shows the commands for checking storage and reading the log. You can close the window once the Pi accepts the run.
 
 The window displays the Pi recording folder and the saved path. For photos and videos the preview resumes automatically. **Copy last to Mac…** exports the last capture for this host to an explicitly chosen Mac folder. For a time-lapse, wait until the run finishes. Earlier captures remain in the displayed Pi folder. Run `./microscope.py --help` for command-line options.
 
@@ -61,11 +79,13 @@ Once `timelapse.sh` prints the recording folder, you can disconnect the Mac, clo
 ./live-microscope.sh --watch
 ```
 
+In the upper-left corner, **REC** and **Every** show that the Pi recorder holds the camera lock and has recently saved a frame at the indicated capture interval. **Last save** shows the timestamp of the most recently confirmed JPEG in the viewer’s local time and its age. **Running** is time since the experiment began. **Left** estimates time until the scheduled stop, including a scheduled continuation when configured. The Pi supplies these values with the preview. The viewer reports an overdue save or stale feed if confirmation stops. Reopen the watch view at a handoff if the first stream closes.
+
 This shows a continuous 2028 × 1520 color preview (requested 6 frames/s) from the same camera session that saves the full-resolution JPEGs. Press **Q** to leave and repeat the command whenever you return. Watch mode exits if there is no active experiment. The GUI's **Connect** button also attaches to an active run. The window title shows the received preview dimensions. The recorder selects the preview size when a run starts. During a run the Pi keeps only the latest preview in shared memory. The laptop can drop frames or disconnect without blocking or stopping acquisition.
 
 ## Time-lapse on the Pi
 
-Focus in the live viewer, then press **Q** to release the camera. Run `./timelapse.sh` on the Mac for 3 days at one frame per minute. To set the duration in minutes and interval in seconds, pass them in that order. This example records for two hours at one frame every 30 seconds.
+Focus in the live viewer, then press **Q** to release the camera. Run `./timelapse.sh` on the Mac for 7 days at one frame per minute. To set the duration in minutes and interval in seconds, pass them in that order. This example records for two hours at one frame every 30 seconds.
 
 ```sh
 ./timelapse.sh 120 30
@@ -75,7 +95,7 @@ The launcher starts the Picamera2 recorder as a detached process on the Pi. Each
 
 Both scripts accept `-h` or `--help`. The time-lapse script reports immediate capture failures in Terminal. If a capture stops later, check the printed log command for the camera's error message.
 
-The default run produces about 4,320 full-resolution JPEGs (4056 × 3040). At 3 MB per JPEG the sequence takes about 13 GB. Compression depends on the scene. After the first frame, the Pi writes its measured size and the projected total to `size-estimate.txt`. The launcher prints the command to read it.
+The default run produces about 10,080 full-resolution JPEGs (4056 × 3040). At 3 MB per JPEG the sequence takes about 30 GB. Compression depends on the scene. After the first frame, the Pi writes its measured size and the projected total to `size-estimate.txt`. The launcher prints the command to read it.
 
 Each new run includes `frames.csv` with one row per saved JPEG. `capture_utc` is the exposure timestamp from the Pi clock in ISO 8601 UTC to milliseconds. `elapsed_ms` is the difference between that frame’s sensor timestamp and the first frame’s sensor timestamp, rounded to the nearest millisecond. Use these measured intervals for analysis. The requested interval controls scheduling, and clock drift matters over long runs. The other columns give exposure time in microseconds, analogue gain, and digital gain.
 
