@@ -78,4 +78,4 @@ REMOTE
         command_on_pi="if [ -d /proc/$mask_pid/cwd ]; then $command_on_pi; else echo 'Experiment ended. Reopen the viewer.' >&2; exit 3; fi"
     fi
 fi
-"${remote[@]}" "$command_on_pi" | uv run --script "${0:A:h}/live-window.py" "${mask_args[@]}"
+"${remote[@]}" "$command_on_pi" | uv run --script "${0:A:h}/client/live-window.py" "${mask_args[@]}"

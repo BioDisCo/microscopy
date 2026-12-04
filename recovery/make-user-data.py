@@ -27,7 +27,7 @@ def main():
     if check.returncode:
         parser.error("ssh-keygen could not validate the public key")
 
-    recorder = Path(__file__).resolve().parents[1] / "Camera_recorder.py"
+    recorder = Path(__file__).resolve().parents[1] / "pi" / "microscope-capture"
     payload = base64.b64encode(recorder.read_bytes()).decode("ascii")
     print("#cloud-config")
     print(f"""hostname: pi-motic

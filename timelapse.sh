@@ -8,8 +8,8 @@ Usage: timelapse.sh [DURATION_MINUTES INTERVAL_SECONDS [SSH_HOST]]
        timelapse.sh -h | --help
 
 Save numbered JPEGs in the configured Pi recording folder. Close the standalone focus viewer with Q before starting.
-With no arguments, record for 3 days at one frame per minute on pi-motic.
-At 3 MB per JPEG, this is about 13 GB for 4,320 frames.
+With no arguments, record for 7 days at one frame per minute on pi-motic.
+At 3 MB per JPEG, this is about 30 GB for 10,080 frames.
 The run continues when the Mac disconnects.
 
 Examples:
@@ -31,7 +31,7 @@ elif [[ $# != 0 && $# != 2 && $# != 3 ]]; then
     usage_error "Supply both duration in minutes and interval in seconds, optionally followed by the SSH host."
 fi
 
-minutes=${1-4320}
+minutes=${1-10080}
 interval=${2-60}
 [[ $minutes =~ ^[1-9][0-9]{0,8}$ ]] || usage_error "Duration must be a positive whole number of minutes (up to 9 digits)."
 [[ $interval =~ ^[1-9][0-9]{0,8}$ ]] || usage_error "Interval must be a positive whole number of seconds (up to 9 digits)."
