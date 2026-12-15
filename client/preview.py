@@ -163,8 +163,15 @@ class Preview(QWidget):
                 if item.checkState() == Qt.CheckState.Checked:
                     painter.drawImage(image_rect, outline)
             self.draw_scale(painter, image_rect)
+            visible = image_rect.intersected(QRectF(self.rect()))
+            text = f"Zoom {self.zoom:.2f}".rstrip("0").rstrip(".") + "×"
+            metrics = painter.fontMetrics()
+            box = QRectF(visible.left()+12, visible.bottom()-metrics.height()-20,
+                         metrics.horizontalAdvance(text)+16, metrics.height()+8)
+            painter.fillRect(box, QColor(0, 0, 0, 170))
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
             if self.recording_text:
-                visible = image_rect.intersected(QRectF(self.rect()))
                 lines = self.recording_text.splitlines()
                 metrics = painter.fontMetrics()
                 box = QRectF(visible.left()+12, visible.top()+12,

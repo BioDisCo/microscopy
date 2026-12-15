@@ -1,6 +1,7 @@
 """Desktop recorder window and SSH capture controls."""
 
 from datetime import datetime
+from math import log2
 from pathlib import Path, PurePosixPath
 import shlex
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ from PySide6.QtCore import QDir, QProcess, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QInputDialog, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .preview import Preview, add_optics_controls, add_view_menu, newest_preview_frame
@@ -34,6 +35,10 @@ class Recorder(QWidget):
         self.process = None
         self.stage = "idle"
         self.monitoring = False
+        self.meter_preview = False
+        self.restart_preview = False
+        self.meter_version = 0
+        self.meter_settings = None
         self.next_capture = False
         self.temp = None
         self.buffer = bytearray()
@@ -61,6 +66,37 @@ class Recorder(QWidget):
         add_view_menu(layout, self, self.preview)
         layout.addWidget(self.preview, 1)
         self.layers = add_optics_controls(layout, self.preview)
+
+        self.meter_bar = QWidget()
+        meter = QHBoxLayout(self.meter_bar)
+        meter.setContentsMargins(0, 0, 0, 0)
+        meter.addWidget(QLabel("Exposure"))
+        scale = QVBoxLayout()
+        scale.setSpacing(0)
+        self.ev = QSlider(Qt.Orientation.Horizontal)
+        self.ev.setRange(-6, 6)
+        self.ev.setPageStep(3)
+        self.ev.setTickInterval(3)
+        self.ev.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.ev.setAccessibleName("Exposure offset, in thirds of a stop")
+        self.ev.setToolTip("0 is the metered exposure. Each step is ⅓ EV.")
+        scale.addWidget(self.ev)
+        ticks = QHBoxLayout()
+        for value in ("−2", "−1", "0", "+1", "+2"):
+            if ticks.count():
+                ticks.addStretch()
+            ticks.addWidget(QLabel(value))
+        scale.addLayout(ticks)
+        meter.addLayout(scale, 1)
+        self.meter_readout = QLabel("Connect to meter exposure")
+        self.meter_readout.setMinimumWidth(200)
+        meter.addWidget(self.meter_readout)
+        self.remeter = QPushButton("Meter again")
+        self.remeter.setToolTip("Measure this field again and use it as 0 EV")
+        meter.addWidget(self.remeter)
+        self.ev.valueChanged.connect(lambda _: self.adjust_exposure())
+        self.remeter.clicked.connect(lambda: self.adjust_exposure(recalibrate=True))
+        layout.addWidget(self.meter_bar)
 
         controls = QHBoxLayout()
         self.mode = QComboBox()
@@ -104,7 +140,7 @@ class Recorder(QWidget):
         self.result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.result)
         self.host.textEdited.connect(self.host_changed)
-        self.mode.currentIndexChanged.connect(self.refresh)
+        self.mode.currentIndexChanged.connect(self.mode_changed)
         self.refresh()
 
     @staticmethod
@@ -116,6 +152,47 @@ class Recorder(QWidget):
         box.setAccessibleName(name)
         return box
 
+    def mode_changed(self):
+        if (self.stage == "live" and not self.monitoring and
+                self.meter_preview != (self.mode.currentText() == "Time-lapse")):
+            self.restart_preview = True
+            self.stop_preview()
+        else:
+            self.refresh()
+
+    def reset_meter_slider(self):
+        self.ev.blockSignals(True)
+        self.ev.setValue(0)
+        self.ev.blockSignals(False)
+
+    def adjust_exposure(self, recalibrate=False):
+        if self.stage != "live" or not self.meter_preview or self.monitoring:
+            return
+        if recalibrate:
+            self.reset_meter_slider()
+        self.meter_settings = None
+        self.meter_version += 1
+        command = "meter" if recalibrate else "set"
+        self.process.write(f"{command} {self.meter_version} {self.ev.value()}\n".encode("ascii"))
+        self.meter_readout.setText("Metering…" if recalibrate else f"Setting {self.ev.value()/3:+.2f} EV…")
+        self.refresh()
+
+    def read_meter(self, jpeg):
+        if not jpeg.startswith(b"\xff\xd8\xff\xfe") or jpeg[6:18] != b"MoticMeter1 ":
+            return
+        end = 4 + int.from_bytes(jpeg[4:6], "big")
+        version, settings = jpeg[18:end].decode("ascii").split()
+        if int(version) != self.meter_version or self.meter_settings == settings:
+            return
+        reference, shutter, gain, _, _ = map(float, settings.split(","))
+        offset = log2(shutter / reference)
+        limited = abs(offset - self.ev.value()/3) > 0.05
+        label = "0.00" if abs(offset) < 0.005 else f"{offset:+.2f}"
+        self.meter_readout.setText(f"{label} EV · {shutter/1000:.2f} ms · {gain:.2f}×"
+                                  + (" · limit" if limited else ""))
+        self.meter_settings = settings
+        self.refresh()
+
     def refresh(self):
         mode = self.mode.currentText()
         photo, video, lapse = (mode == name for name in ("Photo", "Video", "Time-lapse"))
@@ -124,6 +201,11 @@ class Recorder(QWidget):
         self.connect_button.setText("Disconnect" if self.stage == "live" else "Connect")
         self.connect_button.setEnabled(available)
         self.mode.setEnabled(available)
+        self.meter_bar.setVisible(lapse and not self.monitoring)
+        self.meter_bar.setEnabled(available and self.stage == "live" and self.meter_preview and
+                                  not self.preview.image.isNull())
+        if self.stage == "idle":
+            self.meter_readout.setText("Connect to meter exposure")
         self.format.setVisible(photo)
         self.duration_label.setVisible(not photo)
         self.video_seconds.setVisible(video)
@@ -134,7 +216,8 @@ class Recorder(QWidget):
             widget.setEnabled(available)
         self.capture_button.setText({"Photo": "Take photo", "Video": "Record video",
                                      "Time-lapse": "Start time-lapse"}[mode])
-        self.capture_button.setEnabled(available and self.stage == "live" and not self.monitoring and not self.preview.image.isNull())
+        self.capture_button.setEnabled(available and self.stage == "live" and not self.monitoring and
+                                       not self.preview.image.isNull() and (not lapse or self.meter_settings is not None))
         self.change_folder.setEnabled(available)
         self.copy_button.setEnabled(available and self.last_capture is not None)
         self.location.setText(f"Recording folder on Pi   {self.pi_folder or 'Connect to view'}")
@@ -248,15 +331,21 @@ class Recorder(QWidget):
         self.preview.message = "Connecting…"
         self.preview.update()
         self.connection_status.setText("Connecting…")
-        self.run("live", [str(HERE / "live-microscope.sh"), "--stream", self.host.text()])
+        self.meter_preview = self.mode.currentText() == "Time-lapse"
+        self.meter_settings = None
+        self.meter_version = 0
+        self.reset_meter_slider()
+        self.meter_readout.setText("Metering…")
+        flags = ["--stream", "--meter"] if self.meter_preview else ["--stream"]
+        self.run("live", [str(HERE / "live-microscope.sh"), *flags, self.host.text()])
 
     def stop_preview(self):
         self.stage = "stopping"
         self.refresh()
-        # rpicam-vid releases the camera before SSH exits and capture starts.
+        # Wait for the preview process to release the Pi camera before starting capture.
         self.process.write(b"x\n")
         self.process.closeWriteChannel()
-        QTimer.singleShot(3000, self.process, self.process.kill)
+        QTimer.singleShot(10000 if self.meter_preview else 3000, self.process, self.process.kill)
 
     def run(self, stage, command):
         self.stage = stage
@@ -298,7 +387,11 @@ class Recorder(QWidget):
         if jpeg is None:
             return
         first = self.preview.image.isNull()
-        if self.preview.set_frame(jpeg) and first:
+        if not self.preview.set_frame(jpeg):
+            return
+        if self.meter_preview and not self.monitoring:
+            self.read_meter(jpeg)
+        if first:
             frame = self.preview.image
             label = "Watching time-lapse" if self.monitoring else "Live"
             dimensions = f"{frame.width()} × {frame.height()}"
@@ -308,6 +401,8 @@ class Recorder(QWidget):
 
     def request_capture(self):
         if self.stage != "live" or self.next_capture or self.monitoring:
+            return
+        if self.mode.currentText() == "Time-lapse" and self.meter_settings is None:
             return
         if self.mode.currentText() == "Time-lapse" and self.interval.value() >= self.hours.value() * 3600:
             self.result.setText("Choose a frame interval shorter than the time-lapse duration.")
@@ -322,7 +417,8 @@ class Recorder(QWidget):
         mode = self.mode.currentText()
         if mode == "Time-lapse":
             self.connection_status.setText("Starting time-lapse…")
-            self.run("timelapse", [str(HERE / "timelapse.sh"), str(60 * self.hours.value()),
+            self.run("timelapse", [str(HERE / "timelapse.sh"), "--meter-settings", self.meter_settings,
+                                  str(60 * self.hours.value()),
                                   str(self.interval.value()), host])
             return
         suffix = ".mp4" if mode == "Video" else {"JPEG": ".jpg", "PNG": ".png"}[self.format.currentText()]
@@ -345,6 +441,12 @@ class Recorder(QWidget):
         self.process.deleteLater()
         self.process = None
         self.stage = "idle"
+        if stage == "stopping" and self.restart_preview:
+            self.restart_preview = False
+            if code == 0:
+                self.start_preview()
+                return
+            self.result.setText(detail or "Could not switch preview modes. Reconnect to retry.")
         if stage == "stopping" and self.pending_storage is not None and code == 0:
             self.apply_storage()
             return

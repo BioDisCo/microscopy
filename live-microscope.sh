@@ -13,10 +13,12 @@ if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
 fi
 stream=false
 watch_only=false
+meter=false
 mask_args=()
-while [[ ${1:-} == --stream || ${1:-} == --watch || ${1:-} == --mask ]]; do
+while [[ ${1:-} == --stream || ${1:-} == --watch || ${1:-} == --mask || ${1:-} == --meter ]]; do
     case "$1" in
         --stream) stream=true ;;
+        --meter) meter=true ;;
         --watch) watch_only=true ;;
         --mask)
             if [[ $# -lt 2 || ! -f $2 || ! -r $2 ]]; then
@@ -41,6 +43,13 @@ focus_cmd='exec rpicam-vid --signal --nopreview --timeout 0 --mode 2028:1520:12:
 if $stream; then
     watch_cmd+=' --keypress'
     focus_cmd+=' --keypress'
+fi
+if $meter; then
+    if ! $stream || $watch_only; then
+        print -u2 '--meter requires the interactive recorder stream.'
+        exit 2
+    fi
+    focus_cmd='exec microscope-capture --meter-preview'
 fi
 if $watch_only; then
     command_on_pi="exec $watch_cmd"

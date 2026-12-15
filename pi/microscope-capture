@@ -7,6 +7,7 @@ import fcntl
 import io
 from datetime import datetime, timezone
 import json
+from math import isclose, isfinite
 import os
 from pathlib import Path
 import select
@@ -205,7 +206,111 @@ def watch_time_lapse(keypress=False):
                 sleep(0.1)
 
 
-def record_time_lapse(duration, interval):
+def lock_time_lapse_controls(camera, buffer_count, initial=None):
+    if initial is None:
+        initial = camera.capture_metadata()
+    exposure = initial.get("ExposureTime", 0)
+    analogue = initial.get("AnalogueGain", 0)
+    if exposure <= 0 or not isfinite(analogue) or analogue <= 0:
+        raise RuntimeError("camera did not report valid exposure and analogue gain during warm-up")
+    gains = initial.get("ColourGains")
+    if not gains or len(gains) != 2 or not all(isfinite(g) and g > 0 for g in gains):
+        raise RuntimeError("camera did not report valid red and blue gains during warm-up")
+    camera.set_controls({"AeEnable": False, "ExposureTime": exposure, "AnalogueGain": analogue,
+                         "AwbEnable": False, "ColourGains": gains})
+
+    # Requests already queued before set_controls can still carry automatic settings.
+    for _ in range(buffer_count):
+        camera.capture_metadata()
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        metadata = camera.capture_metadata()
+        applied = metadata.get("ColourGains", ())
+        # The sensor rounds requested exposure times to whole line periods.
+        if (not metadata.get("AwbEnable") and
+                isclose(metadata.get("ExposureTime", 0), exposure, rel_tol=0.01, abs_tol=30) and
+                isclose(metadata.get("AnalogueGain", 0), analogue, rel_tol=0.01) and
+                len(applied) == 2 and
+                all(isclose(a, g, rel_tol=0.001) for a, g in zip(applied, gains))):
+            print(f"Locked exposure {metadata['ExposureTime']} us, analogue gain {metadata['AnalogueGain']:.4f}, "
+                  f"red gain {applied[0]:.4f}, blue gain {applied[1]:.4f}.", file=sys.stderr, flush=True)
+            return
+    raise RuntimeError("camera did not apply the requested exposure, analogue gain and white balance")
+
+
+def configure_time_lapse_camera(camera):
+    config = camera.create_still_configuration(
+        main={"size": camera.sensor_resolution, "format": "BGR888"},
+        lores={"size": (2028, 1520), "format": "YUV420"},
+        controls={"FrameRate": 6, "AeEnable": True, "AwbEnable": True}, buffer_count=3,
+    )
+    camera.configure(config)
+    camera.options["quality"] = 93
+    return config
+
+
+def parse_meter_settings(value):
+    try:
+        reference, shutter, analogue, red, blue = value.split(",")
+        reference, shutter = int(reference), int(shutter)
+        analogue, red, blue = float(analogue), float(red), float(blue)
+        if min(reference, shutter) <= 0 or not all(isfinite(g) and g > 0 for g in (analogue, red, blue)):
+            raise ValueError
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid metered exposure settings") from None
+    return {"ExposureTime": shutter, "AnalogueGain": analogue, "ColourGains": (red, blue),
+            "reference_us": reference}
+
+
+def meter_preview():
+    from picamera2 import Picamera2
+
+    # Read unbuffered so select also sees consecutive slider and quit commands.
+    with Picamera2() as camera, os.fdopen(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as commands:
+        config = configure_time_lapse_camera(camera)
+        camera.start()
+        version, step = 0, 0
+        recalibrate = True
+        apply_exposure = True
+        while True:
+            if recalibrate:
+                camera.set_controls({"AeEnable": True, "AwbEnable": True})
+                sleep(2)
+                reference = camera.capture_metadata()
+                recalibrate = False
+            if apply_exposure:
+                target = dict(reference)
+                low, high, _ = camera.camera_controls["ExposureTime"]
+                high = min(high, reference["FrameDuration"])
+                target["ExposureTime"] = max(low, min(high, round(reference["ExposureTime"] * 2 ** (step / 3))))
+                lock_time_lapse_controls(camera, config["buffer_count"], target)
+                apply_exposure = False
+            with camera.captured_request() as request:
+                meta = request.get_metadata()
+                # Show the same processed main image that will be saved, at half resolution.
+                image = request.make_image("main").reduce(2)
+            red, blue = meta["ColourGains"]
+            settings = f"{reference['ExposureTime']},{meta['ExposureTime']},{meta['AnalogueGain']},{red},{blue}"
+            comment = f"MoticMeter1 {version} {settings}".encode("ascii")
+            jpeg = io.BytesIO()
+            image.save(jpeg, format="JPEG", quality=80)
+            frame = jpeg.getbuffer()
+            sys.stdout.buffer.write(b"\xff\xd8\xff\xfe" + (len(comment) + 2).to_bytes(2, "big") + comment)
+            sys.stdout.buffer.write(frame[2:])
+            sys.stdout.buffer.flush()
+            while select.select([commands], [], [], 0)[0]:
+                line = commands.readline().strip()
+                if line in (b"", b"x"):
+                    return
+                command, revision, value = line.split()
+                version, step = int(revision), int(value)
+                if command not in (b"meter", b"set") or not -6 <= step <= 6:
+                    raise ValueError("invalid live exposure command")
+                recalibrate = recalibrate or command == b"meter"
+                apply_exposure = True
+
+
+def record_time_lapse(duration, interval, settings=None):
     from picamera2 import Picamera2
     from picamera2.encoders import JpegEncoder
     from picamera2.outputs import FileOutput
@@ -226,22 +331,21 @@ def record_time_lapse(duration, interval):
         preview.latest.unlink(missing_ok=True)
         try:
             with Picamera2() as camera:
-                config = camera.create_still_configuration(
-                    main={"size": camera.sensor_resolution, "format": "BGR888"},
-                    lores={"size": (2028, 1520), "format": "YUV420"},
-                    controls={"FrameRate": 6}, buffer_count=3,
-                )
-                camera.configure(config)
-                camera.options["quality"] = 93
+                config = configure_time_lapse_camera(camera)
                 camera.start_encoder(JpegEncoder(num_threads=2, q=80), FileOutput(preview), name="lores")
                 camera.start()
-                sleep(2)
+                if settings is None:
+                    sleep(2)  # Let exposure and white balance adapt to the initial illumination.
+                else:
+                    print(f"Live meter reference exposure: {settings['reference_us']} us.", flush=True)
+                lock_time_lapse_controls(camera, config["buffer_count"], settings)
                 start = monotonic()
                 count = 0
                 expected = (duration + interval - 1) // interval
                 with Path("frames.csv").open("x", newline="") as manifest:
                     rows = csv.writer(manifest)
-                    rows.writerow(["filename", "capture_utc", "elapsed_ms", "exposure_us", "analogue_gain", "digital_gain"])
+                    rows.writerow(["filename", "capture_utc", "elapsed_ms", "exposure_us", "analogue_gain", "digital_gain",
+                                   "red_gain", "blue_gain", "colour_temperature_k"])
                     for offset in range(0, duration, interval):
                         delay = start + offset - monotonic()
                         if delay <= -interval:
@@ -260,7 +364,8 @@ def record_time_lapse(duration, interval):
                             first_sensor = sensor
                         utc = datetime.fromtimestamp(wall / 1e9, timezone.utc).isoformat(timespec="milliseconds")
                         rows.writerow([filename.name, utc.replace("+00:00", "Z"), round((sensor-first_sensor)/1e6),
-                                       metadata.get("ExposureTime"), metadata.get("AnalogueGain"), metadata.get("DigitalGain")])
+                                       metadata.get("ExposureTime"), metadata.get("AnalogueGain"), metadata.get("DigitalGain"),
+                                       *metadata.get("ColourGains", (None, None)), metadata.get("ColourTemperature")])
                         manifest.flush()
                         count += 1
                         if count == 1:
@@ -359,6 +464,8 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
     actions.add_argument("--use-internal", action="store_true", help="select the Pi account's dedicated recording folder")
     actions.add_argument("--show-folder", action="store_true", help="print the configured Pi recording folder")
     actions.add_argument("--new-time-lapse", type=int, metavar="FRAMES", help="prepare a run directory for timelapse.sh")
+    actions.add_argument("--meter-preview", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--meter-settings", type=parse_meter_settings, help=argparse.SUPPRESS)
     actions.add_argument("--watch", action="store_true", help="read the current time-lapse preview over stdout")
     actions.add_argument("--record-time-lapse", type=int, nargs=2, metavar=("SECONDS", "INTERVAL"),
                          help=argparse.SUPPRESS)
@@ -368,13 +475,18 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
     if args.seconds is not None and not args.output:
         parser.error("--seconds applies only to MP4 recordings")
     try:
+        if args.meter_settings and not args.record_time_lapse:
+            parser.error("--meter-settings applies only to time-lapse recording")
+        if args.meter_preview:
+            meter_preview()
+            return
         if args.watch:
             sys.exit(watch_time_lapse(args.keypress))
         if args.record_time_lapse:
             duration, interval = args.record_time_lapse
             if not 0 < interval < duration:
                 parser.error("interval must be positive and shorter than duration")
-            record_time_lapse(duration, interval)
+            record_time_lapse(duration, interval, args.meter_settings)
             return
         if args.use_drive is not None or args.use_internal:
             configure_storage(args.use_drive)

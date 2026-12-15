@@ -24,6 +24,14 @@ usage_error() {
     exit 2
 }
 
+# The desktop recorder passes the settings confirmed by the displayed live frame.
+meter_settings=
+if [[ ${1:-} == --meter-settings ]]; then
+    [[ ${2:-} =~ ^[0-9]+,[0-9]+,[0-9.eE+-]+,[0-9.eE+-]+,[0-9.eE+-]+$ ]] || usage_error "Invalid live meter settings."
+    meter_settings=$2
+    shift 2
+fi
+
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
     usage
     exit 0
@@ -42,11 +50,15 @@ fi
 
 host=${3-pi-motic}
 [[ -n $host && $host != -* && $host != *[[:space:]]* ]] || usage_error "Supply an SSH host such as pi-motic or user@hostname."
-folder=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -- "$host" sh -s -- "$duration" "$interval" <<'REMOTE'
+set -- "$duration" "$interval"
+if [[ -n $meter_settings ]]; then set -- "$@" --meter-settings "$meter_settings"; fi
+folder=$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 -- "$host" sh -s -- "$@" <<'REMOTE'
 set -eu
 folder=$(microscope-capture --new-time-lapse "$((($1 + $2 - 1) / $2))")
 cd "$folder"
-nohup microscope-capture --record-time-lapse "$1" "$2" </dev/null >capture.log 2>&1 &
+duration=$1 interval=$2
+shift 2
+nohup microscope-capture "$@" --record-time-lapse "$duration" "$interval" </dev/null >capture.log 2>&1 &
 worker=$!
 # Confirm an actual saved frame before telling the user they can disconnect.
 while ! grep -Fxq 'Recording started.' capture.log; do
