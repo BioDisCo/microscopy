@@ -223,12 +223,18 @@ class Recorder(QWidget):
         self.location.setText(f"Recording folder on Pi   {self.pi_folder or 'Connect to view'}")
 
     def restore_last_capture(self):
-        path = self.settings.value(f"captures/{self.host.text().strip()}/last", "")
+        key = f"captures/{self.host.text().strip()}"
+        path = self.settings.value(f"{key}/last", "")
         self.last_capture = PurePosixPath(path) if path and PurePosixPath(path).is_absolute() else None
+        # Older photos were saved without a JSON file.
+        self.has_sidecar = self.settings.value(f"{key}/has_sidecar", False, type=bool)
 
     def remember_capture(self, path):
         self.last_capture = PurePosixPath(path)
-        self.settings.setValue(f"captures/{self.host.text().strip()}/last", path)
+        self.has_sidecar = self.last_capture.suffix.lower() in (".jpg", ".jpeg", ".png")
+        key = f"captures/{self.host.text().strip()}"
+        self.settings.setValue(f"{key}/last", path)
+        self.settings.setValue(f"{key}/has_sidecar", self.has_sidecar)
 
     def host_changed(self):
         self.pi_folder = ""
@@ -272,7 +278,8 @@ class Recorder(QWidget):
         if target == Path.home() or target == source_root or any((p / ".git").exists() for p in (target, *target.parents)):
             self.result.setText("Choose a dedicated data folder outside the source checkout.")
             return
-        if (target / self.last_capture.name).exists():
+        if (target / self.last_capture.name).exists() or (
+                self.has_sidecar and (target / (self.last_capture.name + ".json")).exists()):
             self.result.setText("A capture with that name already exists in the selected folder.")
             return
         self.export_folder = target
@@ -297,8 +304,9 @@ class Recorder(QWidget):
             self.end_copy(str(error))
             return
         self.connection_status.setText("Copying to Mac…")
-        self.run("copy", ["scp", "-r", *SSH_OPTIONS, "--",
-                          f"{self.host.text()}:{self.last_capture}", self.temp.name])
+        source = f"{self.host.text()}:{self.last_capture}"
+        sources = [source, source + ".json"] if self.has_sidecar else [source]
+        self.run("copy", ["scp", "-r", *SSH_OPTIONS, "--", *sources, self.temp.name])
 
     def end_copy(self, message):
         self.result.setText(message)
@@ -408,6 +416,7 @@ class Recorder(QWidget):
             self.result.setText("Choose a frame interval shorter than the time-lapse duration.")
             return
         self.next_capture = True
+        self.capture_optics = ["--optics", f"{self.preview.objective:g}", f"{self.preview.adapter:g}"]
         self.result.clear()
         self.stop_preview()
 
@@ -417,7 +426,8 @@ class Recorder(QWidget):
         mode = self.mode.currentText()
         if mode == "Time-lapse":
             self.connection_status.setText("Starting time-lapse…")
-            self.run("timelapse", [str(HERE / "timelapse.sh"), "--meter-settings", self.meter_settings,
+            self.run("timelapse", [str(HERE / "timelapse.sh"), *self.capture_optics,
+                                  "--meter-settings", self.meter_settings,
                                   str(60 * self.hours.value()),
                                   str(self.interval.value()), host])
             return
@@ -428,6 +438,7 @@ class Recorder(QWidget):
             args.extend(["--seconds", str(self.video_seconds.value())])
             self.connection_status.setText(f"Recording {self.video_seconds.value()} s…")
         else:
+            args.extend(self.capture_optics)
             self.connection_status.setText("Taking photo…")
         self.run("capture", self.remote(*args))
 
@@ -478,11 +489,16 @@ class Recorder(QWidget):
         if stage == "copy":
             destination = self.export_folder / self.last_capture.name
             source = Path(self.temp.name) / self.last_capture.name
+            sidecar = Path(str(destination) + ".json")
             if code or not source.exists():
                 self.end_copy(detail or "Copy failed. The original is on the Pi.")
+            elif self.has_sidecar and not QDir().rename(str(source) + ".json", str(sidecar)):
+                self.end_copy(f"Could not save {sidecar}. The original is on the Pi.")
             elif QDir().rename(str(source), str(destination)):
                 self.end_copy(f"Copied to {destination}")
             else:
+                if self.has_sidecar:
+                    QDir().remove(str(sidecar))
                 self.end_copy(f"Could not save {destination}. The original is on the Pi.")
             return
         if stage == "stopping" and self.next_capture and code == 0:

@@ -310,7 +310,38 @@ def meter_preview():
                 apply_exposure = True
 
 
-def record_time_lapse(duration, interval, settings=None):
+def optics_metadata(camera, optics):
+    """Nominal specimen dimensions for full-resolution, uncropped stills."""
+    width, height = camera.sensor_resolution
+    model = camera.camera_properties.get("Model", "")
+    pitch = 1.55 if model.lower() == "imx477" else None
+    objective, adapter = optics or (None, None)
+    scale = pitch / (objective * adapter) if pitch and optics else None
+    return {
+        "camera_model": model,
+        "width_px": width,
+        "height_px": height,
+        "sensor_pixel_pitch_um": pitch,
+        "objective_x": objective,
+        "camera_adapter_x": adapter,
+        "estimated_um_per_pixel": scale,
+        "estimated_field_width_um": width * scale if scale else None,
+        "estimated_field_height_um": height * scale if scale else None,
+    }
+
+
+def save_optics(path, metadata):
+    contents = json.dumps(metadata, indent=2, allow_nan=False) + "\n"
+    output = path.open("x")
+    try:
+        with output:
+            output.write(contents)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def record_time_lapse(duration, interval, settings=None, optics=None):
     from picamera2 import Picamera2
     from picamera2.encoders import JpegEncoder
     from picamera2.outputs import FileOutput
@@ -339,6 +370,7 @@ def record_time_lapse(duration, interval, settings=None):
                 else:
                     print(f"Live meter reference exposure: {settings['reference_us']} us.", flush=True)
                 lock_time_lapse_controls(camera, config["buffer_count"], settings)
+                save_optics(Path("optics.json"), optics_metadata(camera, optics))
                 start = monotonic()
                 count = 0
                 expected = (duration + interval - 1) // interval
@@ -411,7 +443,7 @@ def record_video(camera, filename, seconds):
             raise RuntimeError("the saved MP4 contains no readable video frame")
 
 
-def capture(destination, seconds):
+def capture(destination, seconds, optics=None):
     from picamera2 import Picamera2
 
     if not Picamera2.global_camera_info():
@@ -432,14 +464,23 @@ def capture(destination, seconds):
             sleep(2)  # Let exposure and white balance settle before capture.
             if seconds is None:
                 camera.capture_file(str(temporary))
+                metadata = optics_metadata(camera, optics)
             else:
                 record_video(camera, str(temporary), seconds)
         if temporary.stat().st_size == 0:
             raise RuntimeError("the camera produced an empty file")
-        # GNU mv uses a same-filesystem, no-clobber rename, including on exFAT.
-        subprocess.run(["mv", "-nT", "--", str(temporary), str(destination)], check=True)
-        if temporary.exists():
-            raise FileExistsError(f"output file already exists: {destination}")
+        if seconds is None:
+            sidecar = destination.with_name(destination.name + ".json")
+            save_optics(sidecar, metadata)
+        try:
+            # GNU mv uses a same-filesystem, no-clobber rename, including on exFAT.
+            subprocess.run(["mv", "-nT", "--", str(temporary), str(destination)], check=True)
+            if temporary.exists():
+                raise FileExistsError(f"output file already exists: {destination}")
+        except (OSError, subprocess.SubprocessError):
+            if seconds is None:
+                sidecar.unlink(missing_ok=True)
+            raise
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -449,7 +490,7 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples on the Pi:
-  microscope-capture calibration.jpg
+  microscope-capture calibration.jpg --optics 40 0.5
   microscope-capture sample.mp4 --seconds 10
 
   microscope-capture --use-drive /mnt/labdrive
@@ -471,7 +512,15 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
                          help=argparse.SUPPRESS)
     parser.add_argument("--keypress", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--seconds", type=int, help="record video for this many seconds")
+    parser.add_argument("--optics", nargs=2, type=float, metavar=("OBJECTIVE", "ADAPTER"),
+                        help="objective and camera adapter magnifications for stills or time-lapses")
     args = parser.parse_args()
+    if args.optics:
+        if not (args.record_time_lapse or (args.output and not args.output.lower().endswith(".mp4"))):
+            parser.error("--optics applies only to photos and time-lapses")
+        magnification = args.optics[0] * args.optics[1]
+        if not all(isfinite(x) and x > 0 for x in (*args.optics, magnification)):
+            parser.error("magnifications must be positive finite numbers")
     if args.seconds is not None and not args.output:
         parser.error("--seconds applies only to MP4 recordings")
     try:
@@ -486,7 +535,7 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
             duration, interval = args.record_time_lapse
             if not 0 < interval < duration:
                 parser.error("interval must be positive and shorter than duration")
-            record_time_lapse(duration, interval, args.meter_settings)
+            record_time_lapse(duration, interval, args.meter_settings, args.optics)
             return
         if args.use_drive is not None or args.use_internal:
             configure_storage(args.use_drive)
@@ -518,7 +567,7 @@ All captures use the selected Pi storage. Press Q in the live viewer before capt
             check_space(args.seconds * 1_500_000)
         else:
             check_space(40_000_000 if name.suffix.lower() == ".png" else 3_000_000)
-        capture(name, args.seconds)
+        capture(name, args.seconds, args.optics)
     except ImportError as error:
         parser.exit(1, f"Missing camera dependency: {error}. Run on the Pi with its system Python.\n")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

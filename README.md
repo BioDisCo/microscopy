@@ -59,6 +59,21 @@ In **Time-lapse** mode the live view meters the current field. The exposure slid
 
 The window displays the Pi recording folder and the saved path. For photos and videos the preview resumes automatically. **Copy last to Mac…** exports the last capture for this host to an explicitly chosen Mac folder. For a time-lapse, wait until the run finishes. Earlier captures remain in the displayed Pi folder. Run `./microscope.py --help` for command-line options.
 
+## Image scale and metadata
+
+Update the Pi recorder using the [setup command](#setup) before using the updated Mac client. Check **Objective** and **Camera adapter** in the recorder window before taking a photo or starting a time-lapse. The values come from the dropdowns and are saved when you click the capture button. Keep the optics fixed for a time-lapse. Changing the live view later leaves the recorded values unchanged.
+
+Each photo has a separate JSON file, for example `sample.jpg.json`. A time-lapse has one `optics.json` for all frames in its folder. **Copy last to Mac…** includes the JSON file. The scale bar, zoom and mask layers appear only in the live view. They never cover pixels in the saved images.
+
+The JSON records the image dimensions in pixels and the selected magnifications. For the IMX477, the recorder divides the nominal sensor pixel pitch of 1.55 µm by both magnifications to estimate the specimen length per pixel. With a 40× objective and 0.5× adapter, `estimated_um_per_pixel` is 0.0775. For a 4056 × 3040 image, `estimated_field_width_um` is 314.34 and `estimated_field_height_um` is 235.6. Verify these estimates with a stage micrometer before using them for measurements.
+
+For command-line captures, supply the objective and adapter explicitly. Without `--optics`, the magnifications and estimates are `null`. Estimates are also `null` for an unrecognized camera model.
+
+```sh
+./timelapse.sh --optics 40 0.5 120 30
+ssh pi-motic 'microscope-capture sample.jpg --optics 40 0.5'
+```
+
 ## Live view on the Mac
 
 Run `./live-microscope.sh` on the Mac. It streams the IMX477's full field over SSH using its 2028 × 1520 binned mode at a requested 12 frames per second. Press **Q** in the viewer to stop streaming and release the camera. The Mac viewer uses `uv` and Qt, like the recorder window. Scroll over a feature to zoom, then drag to pan. The **View** menu lists zoom in/out (**+**/**−**), reset to fit (**0**), and full screen (**F**). Double-click also resets zoom. The bottom-left corner shows the current display zoom relative to the fitted image (1×). These controls affect only the Mac display. Set **Objective** and **Camera adapter** below the image to match the physical optics. The scale bar follows preview zoom and is marked ≈ because it uses the nominal 1.55 µm IMX477 pixel pitch and optical magnifications. Verify the scale with a stage micrometer for measurements.
